@@ -143,6 +143,27 @@ async def test_native_query_override_followup_and_option_update_never_change_exi
 
 
 @pytest.mark.asyncio
+async def test_native_multi_message_turn_result_is_final_message_only(hass):
+    async def open_conversation(self, conversation_id, mode):
+        return {"conversation_handle": "00000000-0000-4000-8000-000000000002", "mode": mode, "profile_revision": "r1"}
+
+    async def turn(self, handle, text, request_id=None, *, context=None):
+        yield {"type": "text_delta", "message_id": 0, "text": "Let me check that.", "job_id": PAIRED["client_id"]}
+        yield {"type": "text_delta", "message_id": 1, "text": "Still looking.", "job_id": PAIRED["client_id"]}
+        yield {"type": "text_delta", "message_id": 2, "text": "Here is the answer.", "job_id": PAIRED["client_id"]}
+        yield {"type": "done", "job_id": PAIRED["client_id"], "continue_conversation": False}
+
+    with patch.object(VoiceClient, "pair", AsyncMock(return_value=PAIRED)), patch.object(VoiceClient, "capabilities", AsyncMock(return_value=CAPS)), \
+            patch.object(VoiceClient, "open_conversation", open_conversation), patch.object(VoiceClient, "turn", turn):
+        entry = await configure(hass)
+        result = await hass.services.async_call(DOMAIN, "query", {"config_entry_id": entry.entry_id,
+            "prompt": "Synthetic prompt"}, blocking=True, return_response=True)
+        # Buffered callers get the final answer; progress was narrated live
+        # to streaming callers and must not repeat in the turn result.
+        assert result["response"]["speech"]["plain"]["speech"] == "Here is the answer."
+
+
+@pytest.mark.asyncio
 async def test_native_spoken_query_streams_audio_before_final_agent_text(hass):
     heard = asyncio.Event()
     finished = False

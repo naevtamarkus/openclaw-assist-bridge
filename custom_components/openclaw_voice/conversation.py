@@ -73,7 +73,7 @@ class OpenClawConversation(CoordinatorEntity, conversation.ConversationEntity):
                 return {"context": None if bundle else user_input.extra_system_prompt,
                         **({"assist": bundle} if bundle else {})}
 
-            pieces = []
+            messages = []
             continuing = False
 
             async def deltas():
@@ -84,13 +84,12 @@ class OpenClawConversation(CoordinatorEntity, conversation.ConversationEntity):
                         if event["type"] == "text_delta":
                             timing.mark("first_text_received")
                             if message_id != event["message_id"]:
-                                if pieces:
-                                    pieces.append("\n\n")
-                                    if feed:
-                                        await feed.put("\n\n")
+                                if messages and feed:
+                                    await feed.put("\n\n")
                                 message_id = event["message_id"]
+                                messages.append("")
                                 yield {"role": "assistant"}
-                            pieces.append(event["text"])
+                            messages[-1] += event["text"]
                             if feed:
                                 await feed.put(event["text"])
                             yield {"content": event["text"]}
@@ -105,8 +104,12 @@ class OpenClawConversation(CoordinatorEntity, conversation.ConversationEntity):
                     async for content in contents:
                         if exchange:
                             await exchange.accept(content)
-            if pieces:
-                response.async_set_speech("".join(pieces))
+            # The turn result is the agent's final answer only. Progress
+            # messages belong to the streaming ChatLog (and live narration);
+            # a buffered end-of-turn dictation must not repeat stale progress.
+            final_message = next((m for m in reversed(messages) if m.strip()), "")
+            if final_message:
+                response.async_set_speech(final_message)
             return conversation.ConversationResult(response=response, conversation_id=conversation_id,
                                                     continue_conversation=continuing)
         except conversation.ConverseError as error:
