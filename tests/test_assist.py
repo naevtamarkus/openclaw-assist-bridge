@@ -7,6 +7,7 @@ from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context
 from homeassistant.setup import async_setup_component
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
+from homeassistant.components import conversation
 
 from custom_components.openclaw_voice.client import VoiceClient, VoiceTransportError
 from custom_components.openclaw_voice.const import DOMAIN
@@ -93,3 +94,67 @@ async def test_control_is_not_silently_granted_and_missing_bridge_fails_before_d
             "prompt": "Must not fall back"}, blocking=True, return_response=True)
         assert response["response"]["response_type"] == "error"
         turn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_progress_message_flushes_sentence_boundary_before_tool_call(hass):
+    """A progress message must end with a blank line before a tool call runs.
+
+    Streaming TTS sentence splitters (wyoming-piper's SentenceBoundaryDetector)
+    hold a trailing period until more text arrives, so "Ejecutando." would
+    stay silent through the whole tool call without the blank line.
+    """
+    caps = {**CAPS, "assist_tools": {"version": 1}}
+    effects, results = [], []
+    ready = asyncio.Event()
+    assert await async_setup_component(hass, "homeassistant", {})
+    assert await async_setup_component(hass, "intent", {})
+    hass.states.async_set("light.fixture", "off", {"friendly_name": "Fixture Light"})
+
+    async def turn_on(call):
+        effects.append(call)
+        hass.states.async_set("light.fixture", "on")
+
+    hass.services.async_register("light", "turn_on", turn_on)
+
+    async def turn(self, handle, text, request_id=None, *, context=None, assist=None):
+        yield {"type": "text_delta", "job_id": PAIRED["client_id"], "message_id": 0, "text": "Ejecutando."}
+        yield {"type": "tool_call", "job_id": PAIRED["client_id"],
+               "call_id": "00000000-0000-4000-8000-000000000003",
+               "tool_name": "intent__HassTurnOn", "tool_args": {"name": "Fixture Light", "domain": ["light"]}}
+        await asyncio.wait_for(ready.wait(), 3)
+        yield {"type": "text_delta", "job_id": PAIRED["client_id"], "message_id": 1, "text": "Ya está."}
+        yield {"type": "done", "job_id": PAIRED["client_id"]}
+
+    async def result(self, job_id, value):
+        results.append(value)
+        ready.set()
+
+    with patch.object(VoiceClient, "pair", AsyncMock(return_value={**PAIRED, "capabilities": caps})), \
+            patch.object(VoiceClient, "capabilities", AsyncMock(return_value=caps)), \
+            patch.object(VoiceClient, "open_conversation", AsyncMock(return_value={"conversation_handle": PAIRED["client_id"]})), \
+            patch.object(VoiceClient, "turn", turn), patch.object(VoiceClient, "tool_result", result), \
+            patch.object(VoiceClient, "tool_claim", AsyncMock()):
+        entry = await configure(hass)
+        async_expose_entity(hass, "conversation", "light.fixture", True)
+        options = await hass.config_entries.options.async_init(entry.entry_id)
+        updated = await hass.config_entries.options.async_configure(options["flow_id"],
+            {"session_mode": "persistent", CONF_LLM_HASS_API: ["assist"]})
+        assert updated["type"] == "create_entry"
+        await hass.async_block_till_done()
+        entity = entry.runtime_data.entities["conversation"]
+        deltas = []
+        chat_log = conversation.ChatLog(hass, conversation_id="boundary-tool-test",
+            delta_listener=lambda log, delta: deltas.append(delta))
+        user_input = conversation.ConversationInput(text="turn on Fixture Light", context=Context(),
+            conversation_id="boundary-tool-test", device_id=None, satellite_id=None,
+            language="en", agent_id=entity.entity_id)
+        response = await entity._async_handle_message(user_input, chat_log)
+        assert response.response.speech["plain"]["speech"] == "Ya está."
+        assert effects
+        tool_index = next(i for i, d in enumerate(deltas) if d.get("tool_calls"))
+        # The blank-line commit sits between the progress text and the tool call.
+        assert deltas[tool_index - 1] == {"content": "\n\n"}
+        assert deltas[tool_index - 2] == {"content": "Ejecutando."}
+        # The final message follows the tool result without another stray flush.
+        assert {"content": "Ya está."} in deltas

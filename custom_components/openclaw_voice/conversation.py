@@ -79,11 +79,20 @@ class OpenClawConversation(CoordinatorEntity, conversation.ConversationEntity):
             async def deltas():
                 nonlocal continuing
                 message_id = None
+                pending_message_text = False
                 async with aclosing(request.events(user_input.text, prepare)) as events:
                     async for event in events:
                         if event["type"] == "text_delta":
                             timing.mark("first_text_received")
                             if message_id != event["message_id"]:
+                                if pending_message_text:
+                                    # A blank line commits the finished message for
+                                    # streaming TTS sentence splitters: wyoming-piper
+                                    # holds a trailing period until more text arrives,
+                                    # so a progress message would stay silent through
+                                    # the next message's first characters.
+                                    yield {"content": "\n\n"}
+                                    pending_message_text = False
                                 if messages and feed:
                                     await feed.put("\n\n")
                                 message_id = event["message_id"]
@@ -93,7 +102,14 @@ class OpenClawConversation(CoordinatorEntity, conversation.ConversationEntity):
                             if feed:
                                 await feed.put(event["text"])
                             yield {"content": event["text"]}
+                            pending_message_text = True
                         elif event["type"] == "tool_call":
+                            if pending_message_text:
+                                # Same commit across the tool-call gap: a progress
+                                # message must narrate while the tool runs, not
+                                # after it returns.
+                                yield {"content": "\n\n"}
+                                pending_message_text = False
                             async for delta in exchange.deltas(event):
                                 yield delta
                             message_id = None

@@ -9,12 +9,12 @@ import pytest
 import pytest_asyncio
 from homeassistant.auth import auth_manager_from_config
 from homeassistant.config_entries import ConfigEntries
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.setup import async_setup_component
 from homeassistant import bootstrap, loader
 from homeassistant.helpers import entity_registry as er
 from homeassistant.components.assist_pipeline import async_get_pipeline
-from homeassistant.components import tts
+from homeassistant.components import conversation, tts
 
 from custom_components.openclaw_voice.client import VoiceClient
 from custom_components.openclaw_voice.const import DOMAIN
@@ -140,6 +140,44 @@ async def test_native_query_override_followup_and_option_update_never_change_exi
         new = await hass.services.async_call(DOMAIN, "query", base, blocking=True, return_response=True)
         assert new["session_mode"] == "per_conversation"
         assert [mode for _, mode in opened] == ["persistent", "per_conversation", "per_conversation"]
+
+
+@pytest.mark.asyncio
+async def test_message_boundary_flushes_for_streaming_sentence_splitters(hass):
+    """A finished message must end with a blank line in the ChatLog stream.
+
+    Streaming TTS sentence splitters (wyoming-piper's SentenceBoundaryDetector)
+    hold a trailing period until more text arrives, so a progress message
+    would stay silent until the next message's first characters without the
+    blank line.
+    """
+
+    async def open_conversation(self, conversation_id, mode):
+        return {"conversation_handle": "00000000-0000-4000-8000-000000000002", "mode": mode, "profile_revision": "r1"}
+
+    async def turn(self, handle, text, request_id=None, *, context=None):
+        yield {"type": "text_delta", "message_id": 0, "text": "Ejecutando.", "job_id": PAIRED["client_id"]}
+        yield {"type": "text_delta", "message_id": 1, "text": "listo de nuevo.", "job_id": PAIRED["client_id"]}
+        yield {"type": "done", "job_id": PAIRED["client_id"], "continue_conversation": False}
+
+    with patch.object(VoiceClient, "pair", AsyncMock(return_value=PAIRED)), patch.object(VoiceClient, "capabilities", AsyncMock(return_value=CAPS)), \
+            patch.object(VoiceClient, "open_conversation", open_conversation), patch.object(VoiceClient, "turn", turn):
+        entry = await configure(hass)
+        entity = entry.runtime_data.entities["conversation"]
+        deltas = []
+        chat_log = conversation.ChatLog(hass, conversation_id="boundary-test",
+            delta_listener=lambda log, delta: deltas.append(delta))
+        user_input = conversation.ConversationInput(text="run it", context=Context(),
+            conversation_id="boundary-test", device_id=None, satellite_id=None,
+            language="en", agent_id=entity.entity_id)
+        result = await entity._async_handle_message(user_input, chat_log)
+        # Buffered callers still get the final message only, unmodified.
+        assert result.response.speech["plain"]["speech"] == "listo de nuevo."
+        assert [d for d in deltas if "content" in d] == [
+            {"content": "Ejecutando."},
+            {"content": "\n\n"},
+            {"content": "listo de nuevo."},
+        ]
 
 
 @pytest.mark.asyncio
